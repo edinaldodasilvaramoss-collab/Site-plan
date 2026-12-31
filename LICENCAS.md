@@ -18,4 +18,4 @@ Todas permitem o uso e a redistribuição nestas condições:
 A imagem de fundo padrão (`assets/fundo-padrao.webp`) e o ícone do site
 foram criados para este projeto. Nenhuma foto pessoal faz parte deste
 pacote: fotos de perfil, capas de livros, fundo personalizado e anexos são
-escolhidos pelo usuário no aparelho e ficam guardados só no navegador.
+escolhidos pelo usuário no aparelho e ficam guardados no banco de dados online do site (Supabase), sincronizados entre os aparelhos.
