@@ -7,11 +7,12 @@
  *   tipo, salt, hash SHA-256 (salt + tipo + segredo), e-mail de recuperação
  *   e data da alteração. Como esses campos viajam no "index" sincronizado
  *   (ver sync.js), a senha definida num aparelho vale no outro.
- * - "Esqueci minha senha" usa o Supabase Auth: pede o código por e-mail
- *   (POST /auth/v1/otp) e confere o código digitado (POST /auth/v1/verify).
- *   Para o e-mail trazer o código numérico (e não só um link), os modelos
- *   "Magic link or OTP" e "Confirm sign up" do Supabase precisam incluir
- *   {{ .Token }} — ajuste único no painel do Supabase.
+ * - "Esqueci minha senha" usa o link mágico do Supabase Auth
+ *   (POST /auth/v1/otp com redirect_to de volta para o site). Ao voltar
+ *   pelo link, a sessão vem no fragmento da URL; conferimos o e-mail
+ *   autenticado (GET /auth/v1/user) contra o e-mail de recuperação dos
+ *   perfis e só então liberamos criar a senha nova. Os tokens são
+ *   apagados da URL assim que a página abre.
  * - Visual das telas de senha: só preto, branco e cinza, com a foto real
  *   do perfil junto do nome.
  */
@@ -22,6 +23,8 @@
   var STATE_KEY = "db-v1";
   var LS_STATE_KEY = "site-edinaldo:db-v1";
   var LS_BLOB_PREFIX = "site-edinaldo:blob:";
+  var LS_RECOVERY_KEY = "site-edinaldo:password-recovery";
+  var RECOVERY_REDIRECT = "https://privatplan.netlify.app";
 
   /* ---------- estado local (mesmo cache que o app e o sync usam) ---------- */
 
@@ -111,7 +114,7 @@
     return sha256Hex(salt + ":" + type + ":" + secret);
   }
 
-  /* ---------- Supabase Auth (código por e-mail) ---------- */
+  /* ---------- Supabase Auth (link por e-mail) ---------- */
 
   function supabaseConfig() {
     // Reaproveita a URL/chave pública que o sync.js já carrega na página.
@@ -147,12 +150,56 @@
     });
   }
 
-  function sendEmailCode(email) {
-    return authPost("/auth/v1/otp", { email: email, create_user: true });
+  function sendEmailLink(email) {
+    return authPost(
+      "/auth/v1/otp?redirect_to=" + encodeURIComponent(RECOVERY_REDIRECT),
+      { email: email, create_user: true });
   }
 
-  function verifyEmailCode(email, token) {
-    return authPost("/auth/v1/verify", { type: "email", email: email, token: token });
+  // Quem é o dono da sessão que voltou pelo link do e-mail?
+  function fetchAuthUser(accessToken) {
+    return supabaseConfig().then(function (cfg) {
+      return fetch(cfg.url + "/auth/v1/user", {
+        headers: {
+          "apikey": cfg.key,
+          "Authorization": "Bearer " + accessToken,
+        },
+      }).then(function (res) {
+        return res.text().then(function (text) {
+          var data = null;
+          try { data = text ? JSON.parse(text) : null; } catch (e) { /* texto puro */ }
+          if (!res.ok || !data || !data.email) {
+            throw new Error("sessão do link inválida");
+          }
+          return data;
+        });
+      });
+    });
+  }
+
+  /* Perfil que pediu a recuperação neste aparelho (se houver). O link
+   * também funciona em outro aparelho: lá, o perfil é identificado pelo
+   * e-mail de recuperação autenticado. */
+  function savePendingRecovery(profile) {
+    try {
+      localStorage.setItem(LS_RECOVERY_KEY, JSON.stringify({
+        profileId: profile.id,
+        profileName: profile.name,
+        email: profile.password ? profile.password.email : "",
+        requestedAt: Date.now(),
+      }));
+    } catch (e) { /* sem localStorage, o e-mail identifica o perfil */ }
+  }
+
+  function readPendingRecovery() {
+    try {
+      var raw = localStorage.getItem(LS_RECOVERY_KEY);
+      return raw ? JSON.parse(raw) : null;
+    } catch (e) { return null; }
+  }
+
+  function clearPendingRecovery() {
+    try { localStorage.removeItem(LS_RECOVERY_KEY); } catch (e) { /* ignora */ }
   }
 
   /* ---------- utilidades de tela ---------- */
@@ -423,7 +470,7 @@
     opts = opts || {};
     var body = openSheet(profile, avatar,
       opts.title || "Criar senha do perfil",
-      "A senha vale em qualquer aparelho. Se esquecer, um código chega no e-mail de recuperação.");
+      "A senha vale em qualquer aparelho. Se esquecer, um link chega no e-mail de recuperação para criar uma senha nova.");
     overlay.querySelector('[data-pw="back"]').addEventListener("click", function () {
       if (opts.onBack) opts.onBack(); else closeOverlay();
     });
@@ -486,7 +533,7 @@
           email = emailInput.value.trim();
           var secret = control._getSecret();
           if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
-            errorBox(body, "Coloque um e-mail válido — é para ele que o código chega se você esquecer a senha.");
+            errorBox(body, "Coloque um e-mail válido — é para ele que o link chega se você esquecer a senha.");
             emailInput.focus();
             return;
           }
@@ -621,7 +668,8 @@
   function forgotFlow(profile, avatar, onEnter) {
     var email = profile.password.email;
     var body = openSheet(profile, avatar, "Esqueci minha senha",
-      "Vamos enviar um código para " + maskEmail(email) + ". Digite o código que chegar para criar uma senha nova.");
+      "Vamos enviar um link para " + maskEmail(email) +
+      ". Abra o e-mail e toque no link para voltar aqui e criar uma senha nova.");
     overlay.querySelector('[data-pw="back"]').addEventListener("click", function () {
       unlockFlow(profile, avatar, onEnter);
     });
@@ -629,75 +677,232 @@
     var send = document.createElement("button");
     send.type = "button";
     send.className = "pw-primary";
-    send.textContent = "Enviar código para meu e-mail";
+    send.textContent = "Enviar link para meu e-mail";
     body.appendChild(send);
-
-    var codeWrap = document.createElement("div");
-    codeWrap.style.display = "none";
-    codeWrap.style.flexDirection = "column";
-    codeWrap.style.gap = "14px";
-    var codeLabel = document.createElement("label");
-    codeLabel.className = "pw-label";
-    codeLabel.textContent = "Código que chegou no e-mail";
-    var codeInput = document.createElement("input");
-    codeInput.className = "pw-input pw-code";
-    codeInput.inputMode = "numeric";
-    codeInput.autocomplete = "one-time-code";
-    codeInput.placeholder = "000000";
-    codeInput.maxLength = 10;
-    var verify = document.createElement("button");
-    verify.type = "button";
-    verify.className = "pw-primary";
-    verify.textContent = "Conferir código";
-    codeWrap.appendChild(codeLabel);
-    codeWrap.appendChild(codeInput);
-    codeWrap.appendChild(verify);
-    body.appendChild(codeWrap);
 
     send.addEventListener("click", function () {
       send.disabled = true;
       send.textContent = "Enviando…";
       errorBox(body, "");
-      sendEmailCode(email).then(function () {
-        send.textContent = "Reenviar código";
+      savePendingRecovery(profile);
+      sendEmailLink(email).then(function () {
+        send.textContent = "Reenviar link";
         send.disabled = false;
-        codeWrap.style.display = "flex";
+        var old = body.querySelector(".pw-ok");
+        if (old) old.remove();
         var ok = document.createElement("div");
         ok.className = "pw-ok";
-        ok.textContent = "Pedido enviado para " + maskEmail(email) +
-          ". Olhe sua caixa de entrada (e o spam) e digite o código aqui.";
-        body.insertBefore(ok, codeWrap);
-        codeInput.focus();
+        ok.textContent = "Link enviado para " + maskEmail(email) +
+          ". Abra sua caixa de entrada (e o spam) e toque no link do e-mail " +
+          "para voltar aqui e criar uma senha nova. O link vale por pouco tempo " +
+          "e só pode ser usado uma vez.";
+        body.insertBefore(ok, send);
       }).catch(function (err) {
         send.disabled = false;
-        send.textContent = "Enviar código para meu e-mail";
+        send.textContent = "Enviar link para meu e-mail";
         var msg = String(err && err.message || "");
         errorBox(body, /rate|seconds|too many/i.test(msg)
-          ? "Calma: só dá para pedir um código por minuto. Espere um pouquinho e tente de novo."
-          : "Não consegui enviar o código agora. Confira a internet e tente de novo.");
+          ? "Calma: só dá para pedir um link por minuto. Espere um pouquinho e tente de novo."
+          : "Não consegui enviar o link agora. Confira a internet e tente de novo.");
       });
     });
+  }
 
-    verify.addEventListener("click", function () {
-      var token = codeInput.value.trim();
-      if (!/^[0-9]{6,10}$/.test(token)) {
-        errorBox(body, "Digite o código numérico que chegou no e-mail.");
-        return;
-      }
-      verify.disabled = true;
-      verify.textContent = "Conferindo…";
-      verifyEmailCode(email, token).then(function () {
-        createPasswordFlow(profile, avatar, {
-          title: "Criar senha nova",
-          email: email,
-          onBack: function () { unlockFlow(profile, avatar, onEnter); },
-          onSaved: function () { closeOverlay(); onEnter(); },
-        });
-      }).catch(function () {
-        verify.disabled = false;
-        verify.textContent = "Conferir código";
-        errorBox(body, "Código errado ou vencido. Confira o e-mail ou peça um código novo.");
+  /* ---------- volta pelo link do e-mail ---------- */
+
+  function sameEmail(a, b) {
+    return !!a && !!b && String(a).trim().toLowerCase() === String(b).trim().toLowerCase();
+  }
+
+  function enterProfileByName(name, tries) {
+    tries = tries || 0;
+    var buttons = Array.from(document.querySelectorAll(
+      'button[aria-label^="Entrar como "], button[aria-label^="Abrir perfil de "]'));
+    var button = buttons.find(function (b) {
+      var label = b.getAttribute("aria-label") || "";
+      return label === "Entrar como " + name || label === "Abrir perfil de " + name;
+    });
+    if (button) { proceed(button, name); return; }
+    if (tries < 20) {
+      setTimeout(function () { enterProfileByName(name, tries + 1); }, 300);
+    }
+    // Sem botão (já dentro do site): a senha nova já está salva.
+  }
+
+  function startPasswordReset(profile, email, onBack) {
+    return avatarUrl(profile).then(function (avatar) {
+      createPasswordFlow(profile, avatar, {
+        title: "Criar senha nova",
+        email: email,
+        onBack: onBack || closeOverlay,
+        onSaved: function () {
+          clearPendingRecovery();
+          closeOverlay();
+          enterProfileByName(profile.name);
+        },
       });
+    });
+  }
+
+  function chooseResetProfile(profiles, email) {
+    var body = openSheet({ name: "Trocar a senha" }, null, "Qual perfil?",
+      "Esse e-mail de recuperação está ligado a mais de um perfil. " +
+      "Toque no perfil que vai trocar a senha.");
+    overlay.querySelector('[data-pw="back"]').addEventListener("click", closeOverlay);
+    profiles.forEach(function (profile) {
+      var b = document.createElement("button");
+      b.type = "button";
+      b.className = "pw-status";
+      b.style.width = "100%";
+      b.style.background = "#fff";
+      b.style.cursor = "pointer";
+      b.style.textAlign = "left";
+      b.style.font = "inherit";
+      var initial = esc((profile.name || "?").trim().charAt(0).toUpperCase() || "?");
+      b.innerHTML = '<div class="pw-avatar">' + initial + "</div>" +
+        "<div><b>" + esc(profile.name) + "</b><span>Trocar a senha deste perfil</span></div>";
+      avatarUrl(profile).then(function (avatar) {
+        if (avatar) {
+          b.querySelector(".pw-avatar").innerHTML = '<img alt="" src="' + avatar + '">';
+        }
+      });
+      b.addEventListener("click", function () {
+        startPasswordReset(profile, email, function () {
+          chooseResetProfile(profiles, email);
+        });
+      });
+      body.appendChild(b);
+    });
+  }
+
+  function recoveryMessageFlow(title, message, pending) {
+    // Tela de erro do link (vencido, inválido ou e-mail sem perfil).
+    var finish = function (profile, avatar) {
+      var body = openSheet(profile, avatar, title, "");
+      overlay.querySelector('[data-pw="back"]').addEventListener("click", closeOverlay);
+      errorBox(body, message);
+      if (pending && pending.email && profile.password) {
+        var again = document.createElement("button");
+        again.type = "button";
+        again.className = "pw-primary";
+        again.textContent = "Enviar um link novo";
+        again.addEventListener("click", function () {
+          forgotFlow(profile, avatar, function () { enterProfileByName(profile.name); });
+        });
+        body.appendChild(again);
+      }
+      var back = document.createElement("button");
+      back.type = "button";
+      back.className = "pw-secondary";
+      back.textContent = "Voltar para os perfis";
+      back.addEventListener("click", closeOverlay);
+      body.appendChild(back);
+    };
+    if (pending && pending.profileId) {
+      freshProfile(pending.profileId).then(function (profile) {
+        if (profile) {
+          return avatarUrl(profile).then(function (avatar) { finish(profile, avatar); });
+        }
+        finish({ name: pending.profileName || "Esqueci minha senha" }, null);
+      }).catch(function () {
+        finish({ name: pending.profileName || "Esqueci minha senha" }, null);
+      });
+    } else {
+      finish({ name: "Esqueci minha senha" }, null);
+    }
+  }
+
+  // Espera a sincronização trazer os perfis (link aberto em outro
+  // aparelho pode começar sem estado local) e devolve os perfis cujo
+  // e-mail de recuperação bate com o e-mail autenticado.
+  function waitForMatchingProfiles(email) {
+    if (window.__siteSync && window.__siteSync.syncNow) {
+      window.__siteSync.syncNow().catch(function () { /* o ciclo normal tenta */ });
+    }
+    var deadline = Date.now() + 15000;
+    var profilesSeenAt = 0;
+    function attempt() {
+      return readState().then(function (state) {
+        var profiles = (state && Array.isArray(state.profiles)) ? state.profiles : [];
+        if (profiles.length && !profilesSeenAt) profilesSeenAt = Date.now();
+        var matches = profiles.filter(function (p) {
+          return p.password && sameEmail(p.password.email, email);
+        });
+        // Perfis já carregados há alguns segundos sem bater o e-mail:
+        // a sincronização já teve tempo de trazer os campos de senha.
+        if (matches.length || Date.now() > deadline ||
+            (profilesSeenAt && Date.now() - profilesSeenAt > 4000)) return matches;
+        return new Promise(function (resolve) { setTimeout(resolve, 700); })
+          .then(attempt);
+      });
+    }
+    return attempt();
+  }
+
+  function handleRecoveryReturn() {
+    var hash = new URLSearchParams((window.location.hash || "").replace(/^#/, ""));
+    var query = new URLSearchParams(window.location.search || "");
+    var accessToken = hash.get("access_token");
+    var error = hash.get("error") || query.get("error");
+    var errorCode = hash.get("error_code") || query.get("error_code") || "";
+    var code = query.get("code");
+    if (!accessToken && !error && !code) return;
+
+    // Limpa tokens/erros da URL na hora, antes de qualquer espera.
+    ["code", "error", "error_code", "error_description"].forEach(function (k) {
+      query.delete(k);
+    });
+    var clean = window.location.pathname +
+      (query.toString() ? "?" + query.toString() : "");
+    try { window.history.replaceState(null, "", clean); } catch (e) { /* ignora */ }
+
+    var pending = readPendingRecovery();
+
+    if (error || (!accessToken && code)) {
+      var expired = /expired|otp_expired/i.test(errorCode + " " + error);
+      recoveryMessageFlow(
+        expired ? "Esse link venceu" : "Esse link não vale mais",
+        expired
+          ? "O link do e-mail venceu ou já foi usado. Peça um link novo e toque nele assim que chegar."
+          : "Não consegui usar esse link. Peça um link novo em “Esqueci minha senha”, " +
+            "tocando no seu perfil, e use o e-mail mais recente.",
+        pending);
+      return;
+    }
+
+    var body = openSheet({ name: "Esqueci minha senha" }, null,
+      "Conferindo o link…", "Um instante: estamos confirmando seu e-mail.");
+    overlay.querySelector('[data-pw="back"]').addEventListener("click", closeOverlay);
+
+    fetchAuthUser(accessToken).then(function (user) {
+      return waitForMatchingProfiles(user.email).then(function (matches) {
+        if (!matches.length) {
+          clearPendingRecovery();
+          recoveryMessageFlow("E-mail sem perfil",
+            "O e-mail desse link (" + maskEmail(user.email) + ") não é o e-mail de " +
+            "recuperação de nenhum perfil, então nenhuma senha foi liberada. " +
+            "Confira se você abriu o link do e-mail certo ou peça um link novo " +
+            "tocando no seu perfil e em “Esqueci minha senha”.",
+            null);
+          return;
+        }
+        var chosen = null;
+        if (pending && pending.profileId) {
+          chosen = matches.find(function (p) { return p.id === pending.profileId; }) || null;
+        }
+        if (chosen) {
+          startPasswordReset(chosen, user.email);
+        } else if (matches.length === 1) {
+          startPasswordReset(matches[0], user.email);
+        } else {
+          chooseResetProfile(matches, user.email);
+        }
+      });
+    }).catch(function () {
+      recoveryMessageFlow("Esse link não vale mais",
+        "Não consegui confirmar esse link — ele pode ter vencido ou já ter sido usado. " +
+        "Peça um link novo e toque nele assim que chegar.",
+        pending);
     });
   }
 
@@ -875,6 +1080,8 @@
       proceed(button, name);
     });
   }, true);
+
+  handleRecoveryReturn();
 
   new MutationObserver(function () { refreshSettingsButton(); })
     .observe(document.documentElement, { childList: true, subtree: true });
