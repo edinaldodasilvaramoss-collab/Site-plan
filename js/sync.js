@@ -401,6 +401,11 @@
         name: p.name,
         avatarKey: p.avatarKey || null,
         createdAt: p.createdAt || 0,
+        // Senha do perfil (só hash com salt + e-mail de recuperação, nunca
+        // a senha em texto puro) — viaja junto para valer em todo aparelho.
+        password: p.password || null,
+        passwordChoice: p.passwordChoice || null,
+        passwordUpdatedAt: p.passwordUpdatedAt || 0,
       };
     }).sort(function (a, b) { return a.id - b.id; });
 
@@ -446,6 +451,9 @@
         id: p.id, name: p.name, avatarKey: p.avatarKey || null,
         isActive: activeExists ? p.id === activeProfileId : i === 0,
         createdAt: p.createdAt || 0,
+        password: p.password || null,
+        passwordChoice: p.passwordChoice || null,
+        passwordUpdatedAt: p.passwordUpdatedAt || 0,
       };
     });
     var blobs = {};
@@ -503,7 +511,18 @@
   function mergeIndexes(localIndex, remoteIndex) {
     var byId = {};
     (remoteIndex.profiles || []).forEach(function (p) { byId[p.id] = clone(p); });
-    (localIndex.profiles || []).forEach(function (p) { byId[p.id] = clone(p); });
+    (localIndex.profiles || []).forEach(function (p) {
+      var remote = byId[p.id];
+      var merged = clone(p);
+      // Senha do perfil: vale a alteração mais recente, venha de onde vier,
+      // para um aparelho não desfazer a senha criada/trocada no outro.
+      if (remote && (remote.passwordUpdatedAt || 0) > (p.passwordUpdatedAt || 0)) {
+        merged.password = remote.password || null;
+        merged.passwordChoice = remote.passwordChoice || null;
+        merged.passwordUpdatedAt = remote.passwordUpdatedAt || 0;
+      }
+      byId[p.id] = merged;
+    });
     var profiles = Object.keys(byId).map(function (k) { return byId[k]; })
       .sort(function (a, b) { return a.id - b.id; });
     return {
