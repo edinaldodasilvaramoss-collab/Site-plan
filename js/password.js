@@ -24,6 +24,7 @@
   var LS_STATE_KEY = "site-edinaldo:db-v1";
   var LS_BLOB_PREFIX = "site-edinaldo:blob:";
   var LS_RECOVERY_KEY = "site-edinaldo:password-recovery";
+  var SS_UNLOCKED_KEY = "site-edinaldo:password-unlocked";
   var RECOVERY_REDIRECT = "https://privatplan.netlify.app";
 
   /* ---------- estado local (mesmo cache que o app e o sync usam) ---------- */
@@ -116,13 +117,97 @@
 
   /* ---------- Supabase Auth (link por e-mail) ---------- */
 
+  var configPromise = null;
   function supabaseConfig() {
     // Reaproveita a URL/chave pública que o sync.js já carrega na página.
-    return fetch("js/sync.js").then(function (r) { return r.text(); }).then(function (text) {
-      var url = /SUPABASE_URL\s*=\s*"([^"]+)"/.exec(text);
-      var key = /SUPABASE_KEY\s*=\s*"([^"]+)"/.exec(text);
-      if (!url || !key) throw new Error("configuração não encontrada");
-      return { url: url[1], key: key[1] };
+    if (!configPromise) {
+      configPromise = fetch("js/sync.js").then(function (r) { return r.text(); }).then(function (text) {
+        var url = /SUPABASE_URL\s*=\s*"([^"]+)"/.exec(text);
+        var key = /SUPABASE_KEY\s*=\s*"([^"]+)"/.exec(text);
+        if (!url || !key) throw new Error("configuração não encontrada");
+        return { url: url[1], key: key[1] };
+      }).catch(function (err) { configPromise = null; throw err; });
+    }
+    return configPromise;
+  }
+
+  function fetchWithTimeout(url, options, timeoutMs) {
+    options = options || {};
+    if (typeof AbortController === "undefined") return fetch(url, options);
+    var controller = new AbortController();
+    options.signal = controller.signal;
+    var timer = setTimeout(function () { controller.abort(); }, timeoutMs || 8000);
+    return fetch(url, options).then(function (res) {
+      clearTimeout(timer);
+      return res;
+    }, function (err) {
+      clearTimeout(timer);
+      throw err;
+    });
+  }
+
+  /* Index ATUAL no banco online. É ele que manda na hora de entrar num
+   * perfil: o cache local de outro aparelho pode ser de antes de a senha
+   * existir (foi assim que um perfil com senha abriu sem pedir nada). */
+  function fetchRemoteProfiles() {
+    return supabaseConfig().then(function (cfg) {
+      var url = cfg.url + "/rest/v1/app_state?id=eq.index&select=data";
+      return fetchWithTimeout(url, {
+        headers: {
+          "apikey": cfg.key,
+          "Authorization": "Bearer " + cfg.key,
+          "Accept": "application/json",
+        },
+        cache: "no-store",
+      }, 8000);
+    }).then(function (res) {
+      if (!res.ok) throw new Error("Supabase respondeu " + res.status);
+      return res.json();
+    }).then(function (rows) {
+      var data = rows && rows[0] && rows[0].data;
+      if (!data || !Array.isArray(data.profiles)) {
+        throw new Error("index online não encontrado");
+      }
+      return data.profiles;
+    });
+  }
+
+  /* Junta os campos de senha do index online no estado local (vale a
+   * alteração mais recente, como no mergeIndexes do sync.js) e grava de
+   * volta se algo mudou, para as próximas leituras já virem certas. */
+  function mergeRemotePasswordFields(state, remoteProfiles) {
+    if (!state || !Array.isArray(state.profiles)) return false;
+    var changed = false;
+    remoteProfiles.forEach(function (remote) {
+      var local = state.profiles.find(function (p) { return p.id === remote.id; });
+      if (!local) return;
+      var remoteAt = remote.passwordUpdatedAt || 0;
+      var localAt = local.passwordUpdatedAt || 0;
+      if (remoteAt > localAt ||
+          (remoteAt === localAt && remote.password && !local.password)) {
+        local.password = remote.password || null;
+        local.passwordChoice = remote.passwordChoice || null;
+        local.passwordUpdatedAt = remoteAt;
+        changed = true;
+      }
+    });
+    return changed;
+  }
+
+  /* Confere a senha do perfil no banco online e devolve o perfil já
+   * atualizado. Rejeita se não der para conferir (sem internet/timeout). */
+  function refreshProfileOnline(profileId) {
+    return Promise.all([readState(), fetchRemoteProfiles()]).then(function (parts) {
+      var state = parts[0];
+      var remoteProfiles = parts[1];
+      var remote = remoteProfiles.find(function (p) { return p.id === profileId; }) || null;
+      if (state && Array.isArray(state.profiles)) {
+        var changed = mergeRemotePasswordFields(state, remoteProfiles);
+        var local = state.profiles.find(function (p) { return p.id === profileId; }) || null;
+        var finish = function () { return local || remote; };
+        return changed ? writeState(state).then(finish, finish) : finish();
+      }
+      return remote;
     });
   }
 
@@ -447,6 +532,7 @@
       profile.passwordChoice = choice;
       profile.passwordUpdatedAt = Date.now();
       return writeState(state).then(function () {
+        markUnlocked(profileId);
         // Pede ao sync para enviar já (ele também percebe sozinho em segundos).
         if (window.__siteSync && window.__siteSync.syncNow) {
           window.__siteSync.syncNow().catch(function () { /* envia no próximo ciclo */ });
@@ -461,6 +547,29 @@
       if (!state || !Array.isArray(state.profiles)) return null;
       return state.profiles.find(function (p) { return p.id === profileId; }) || null;
     });
+  }
+
+  /* Perfis já liberados NESTA sessão do navegador. Se o site reabrir já
+   * dentro de um perfil com senha (sem passar pela tela de perfis), a
+   * senha é pedida de novo em vez de entrar direto. */
+  function unlockedIds() {
+    try {
+      var raw = sessionStorage.getItem(SS_UNLOCKED_KEY);
+      var ids = raw ? JSON.parse(raw) : [];
+      return Array.isArray(ids) ? ids : [];
+    } catch (e) { return []; }
+  }
+
+  function markUnlocked(profileId) {
+    try {
+      var ids = unlockedIds();
+      if (ids.indexOf(profileId) === -1) ids.push(profileId);
+      sessionStorage.setItem(SS_UNLOCKED_KEY, JSON.stringify(ids));
+    } catch (e) { /* sem sessionStorage, pede a senha ao reabrir */ }
+  }
+
+  function isUnlocked(profileId) {
+    return unlockedIds().indexOf(profileId) !== -1;
   }
 
   /* ---------- fluxo: criar senha (com e-mail e tipo) ---------- */
@@ -615,11 +724,14 @@
 
   /* ---------- fluxo: entrar com a senha / esqueci ---------- */
 
-  function unlockFlow(profile, avatar, onEnter) {
+  function unlockFlow(profile, avatar, onEnter, opts) {
+    opts = opts || {};
     var pw = profile.password;
     var body = openSheet(profile, avatar, "Digite sua senha",
       "Este perfil está protegido com " + typeLabel(pw.type) + ".");
-    overlay.querySelector('[data-pw="back"]').addEventListener("click", closeOverlay);
+    overlay.querySelector('[data-pw="back"]').addEventListener("click", function () {
+      if (opts.onBack) opts.onBack(); else closeOverlay();
+    });
 
     var control = secretControl(pw.type, { placeholder: "Sua senha", onEnter: tryEnter });
     body.appendChild(control);
@@ -650,6 +762,7 @@
       enter.disabled = true;
       hashSecret(pw.salt, pw.type, secret).then(function (hash) {
         if (hash === pw.hash) {
+          markUnlocked(profile.id);
           closeOverlay();
           onEnter();
         } else {
@@ -909,7 +1022,15 @@
   /* ---------- configurações dentro do perfil ---------- */
 
   function settingsFlow() {
+    // Confere o index online antes de mostrar o estado da senha, para um
+    // cache antigo não mostrar "sem senha" num perfil que já tem senha.
     readState().then(function (state) {
+      if (!state || !state.profiles || !state.profiles.length) return state;
+      var active = state.profiles.find(function (p) { return p.isActive; }) || state.profiles[0];
+      return refreshProfileOnline(active.id).then(function () {
+        return readState();
+      }).catch(function () { return state; });
+    }).then(function (state) {
       if (!state || !state.profiles || !state.profiles.length) return;
       var profile = state.profiles.find(function (p) { return p.isActive; }) || state.profiles[0];
       return avatarUrl(profile).then(function (avatar) {
@@ -1024,6 +1145,89 @@
     if (button && document.contains(button)) button.click();
   }
 
+  function loadingSheet(profile, avatar, onCancel) {
+    var body = openSheet(profile, avatar, "Conferindo a senha…",
+      "Um instante: estamos conferindo se este perfil tem senha.");
+    var spinner = document.createElement("div");
+    spinner.className = "pw-spinner";
+    spinner.setAttribute("role", "status");
+    spinner.setAttribute("aria-label", "Conferindo a senha");
+    body.appendChild(spinner);
+    overlay.querySelector('[data-pw="back"]').addEventListener("click", onCancel);
+    return body;
+  }
+
+  function offlineSheet(profile, avatar, onRetry) {
+    var body = openSheet(profile, avatar, "Sem internet para conferir",
+      "Não deu para conferir se este perfil tem senha, então ele não foi " +
+      "liberado. Confira a internet e tente de novo.");
+    overlay.querySelector('[data-pw="back"]').addEventListener("click", closeOverlay);
+    errorBox(body, "Sem conexão com o banco online neste momento.");
+    var retry = document.createElement("button");
+    retry.type = "button";
+    retry.className = "pw-primary";
+    retry.textContent = "Tentar de novo";
+    retry.addEventListener("click", onRetry);
+    body.appendChild(retry);
+    var back = document.createElement("button");
+    back.type = "button";
+    back.className = "pw-secondary";
+    back.textContent = "Voltar para os perfis";
+    back.addEventListener("click", closeOverlay);
+    body.appendChild(back);
+  }
+
+  /* Porta de entrada de um perfil. Primeiro confere o index ATUAL no
+   * banco online (o cache local pode ser de antes da senha existir);
+   * só então decide entre pedir a senha, criar/deixar sem, ou entrar. */
+  function gateProfile(button, name, localProfile) {
+    var cancelled = false;
+    var attempt = function () {
+      cancelled = false;
+      return avatarUrl(localProfile).then(function (avatar) {
+        if (cancelled) return;
+        loadingSheet(localProfile, avatar, function () {
+          cancelled = true;
+          closeOverlay();
+        });
+        return refreshProfileOnline(localProfile.id).then(function (profile) {
+          if (cancelled) return;
+          profile = profile || localProfile;
+          // A foto pode ter vindo junto do perfil atualizado.
+          return avatarUrl(profile).then(function (freshAvatar) {
+            if (cancelled) return;
+            var av = freshAvatar || avatar;
+            if (profile.password) {
+              // Tocar no perfil pede a senha sempre, mesmo se já foi
+              // liberado nesta sessão (outra pessoa pode estar com o aparelho).
+              unlockFlow(profile, av, function () { proceed(button, name); });
+            } else if (profile.passwordChoice === "none") {
+              markUnlocked(profile.id);
+              closeOverlay();
+              proceed(button, name);
+            } else {
+              createPasswordFlow(profile, av, {
+                allowLeaveWithout: true,
+                onBack: closeOverlay,
+                onSaved: function () { closeOverlay(); proceed(button, name); },
+              });
+            }
+          });
+        }).catch(function () {
+          if (cancelled) return;
+          // Sem conferir online: se este aparelho já sabe que há senha,
+          // pede a senha normalmente; se não sabe, NÃO libera em silêncio.
+          if (localProfile.password) {
+            unlockFlow(localProfile, avatar, function () { proceed(button, name); });
+          } else {
+            offlineSheet(localProfile, avatar, attempt);
+          }
+        });
+      });
+    };
+    return attempt();
+  }
+
   document.addEventListener("click", function (ev) {
     var button = ev.target.closest && ev.target.closest(
       'button[aria-label^="Entrar como "], button[aria-label^="Abrir perfil de "]');
@@ -1042,46 +1246,121 @@
     var gateIndex = gateButtons.indexOf(button);
 
     readState().then(function (state) {
-      if (!state || !Array.isArray(state.profiles) || !state.profiles.length) {
-        proceed(button, name);
+      var profile = null;
+      if (state && Array.isArray(state.profiles) && state.profiles.length) {
+        if (gateIndex >= 0 && state.profiles[gateIndex] &&
+            state.profiles[gateIndex].name === name) {
+          profile = state.profiles[gateIndex];
+        } else {
+          profile = state.profiles.find(function (p) { return p.name === name; }) || null;
+        }
+      }
+      if (profile) {
+        gateProfile(button, name, profile);
         return;
       }
-      var profile = null;
-      if (gateIndex >= 0 && state.profiles[gateIndex] &&
-          state.profiles[gateIndex].name === name) {
-        profile = state.profiles[gateIndex];
-      } else {
-        profile = state.profiles.find(function (p) { return p.name === name; }) || null;
-      }
-      if (!profile) { proceed(button, name); return; }
-
-      // Relê o perfil (pode ter mudado com a sincronização).
-      return freshProfile(profile.id).then(function (fresh) {
-        profile = fresh || profile;
-        if (!profile.password && profile.passwordChoice === "none") {
-          proceed(button, name);
-          return;
-        }
-        return avatarUrl(profile).then(function (avatar) {
-          if (profile.password) {
-            unlockFlow(profile, avatar, function () { proceed(button, name); });
-          } else {
-            // Primeira vez: criar senha ou deixar sem.
-            createPasswordFlow(profile, avatar, {
-              allowLeaveWithout: true,
-              onBack: closeOverlay,
-              onSaved: function () { closeOverlay(); proceed(button, name); },
-            });
-          }
+      // Sem estado local (primeiro acesso neste aparelho): identifica o
+      // perfil pelo index online; se não der, avisa em vez de liberar.
+      var placeholder = { id: null, name: name };
+      var cancelled = false;
+      var attempt = function () {
+        cancelled = false;
+        loadingSheet(placeholder, null, function () {
+          cancelled = true;
+          closeOverlay();
         });
-      });
+        fetchRemoteProfiles().then(function (remoteProfiles) {
+          if (cancelled) return;
+          var remote = remoteProfiles.find(function (p) { return p.name === name; }) || null;
+          if (!remote) {
+            offlineSheet(placeholder, null, attempt);
+            return;
+          }
+          gateProfile(button, name, remote);
+        }).catch(function () {
+          if (!cancelled) offlineSheet(placeholder, null, attempt);
+        });
+      };
+      attempt();
     }).catch(function () {
-      // Se algo falhar na leitura, não tranque a pessoa para fora.
-      proceed(button, name);
+      // Falha ao ler o cache local não libera a entrada em silêncio.
+      var placeholder = { id: null, name: name };
+      offlineSheet(placeholder, null, function () {
+        closeOverlay();
+        button.click();
+      });
     });
   }, true);
 
+  /* Reabertura já dentro de um perfil com senha (sem passar pela tela
+   * de perfis): pede a senha antes de mostrar o perfil. Na tela de
+   * perfis quem manda é a porta acima, então aqui não faz nada. */
+  var loadGuardDone = false;
+  function guardActiveProfileOnLoad(tries) {
+    if (loadGuardDone || overlay) return;
+    tries = tries || 0;
+    var gateOpen = Array.from(document.querySelectorAll("h1"))
+      .some(function (h) { return h.textContent.trim() === "Quem está usando?"; });
+    var root = document.querySelector("[data-app-root]");
+    var appReady = !!root && root.children.length > 0 &&
+      !/Carregando/.test(root.textContent || "");
+    if (!appReady || gateOpen) {
+      if (tries < 20) setTimeout(function () { guardActiveProfileOnLoad(tries + 1); }, 500);
+      return;
+    }
+    loadGuardDone = true;
+    readState().then(function (state) {
+      if (!state || !Array.isArray(state.profiles) || !state.profiles.length) return;
+      var active = state.profiles.find(function (p) { return p.isActive; }) || null;
+      if (!active || isUnlocked(active.id)) return;
+      var cancelled = false;
+      var attempt = function () {
+        cancelled = false;
+        return avatarUrl(active).then(function (avatar) {
+          if (cancelled || overlay) return;
+          loadingSheet(active, avatar, function () {
+            // Voltar aqui = ir para a tela de perfis, nunca revelar o perfil.
+            cancelled = true;
+            goToProfileGate();
+          });
+          return refreshProfileOnline(active.id).then(function (profile) {
+            if (cancelled) return;
+            profile = profile || active;
+            if (!profile.password || isUnlocked(profile.id)) {
+              closeOverlay();
+              return;
+            }
+            return avatarUrl(profile).then(function (freshAvatar) {
+              if (cancelled) return;
+              unlockFlow(profile, freshAvatar || avatar, function () { /* já está dentro */ }, {
+                onBack: goToProfileGate,
+              });
+            });
+          }).catch(function () {
+            if (cancelled) return;
+            if (active.password) {
+              unlockFlow(active, avatar, function () { /* já está dentro */ }, {
+                onBack: goToProfileGate,
+              });
+            } else {
+              offlineSheet(active, avatar, attempt);
+            }
+          });
+        });
+      };
+      attempt();
+    }).catch(function () { /* sem cache local, a tela de perfis decide */ });
+  }
+
+  function goToProfileGate() {
+    var switchBtn = Array.from(document.querySelectorAll("button"))
+      .find(function (b) { return /Trocar de perfil/.test(b.textContent || ""); });
+    closeOverlay();
+    if (switchBtn) switchBtn.click();
+  }
+
   handleRecoveryReturn();
+  setTimeout(function () { guardActiveProfileOnLoad(0); }, 600);
 
   new MutationObserver(function () { refreshSettingsButton(); })
     .observe(document.documentElement, { childList: true, subtree: true });
